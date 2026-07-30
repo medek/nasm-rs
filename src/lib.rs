@@ -301,14 +301,21 @@ impl Build {
         });
         //we'll be making use of Vec::pop() which removes the last element. Reverse the list so
         //we're doing things in the order given (it might be important).
+        //Each entry carries its index, so that a job can put its object straight into the
+        //slot the caller expects it in no matter what order the jobs finish in.
         let list = sync::Arc::new(sync::RwLock::new(
-            files.iter().rev().collect::<Vec<&PathBuf>>(),
+            files
+                .iter()
+                .enumerate()
+                .rev()
+                .collect::<Vec<(usize, &PathBuf)>>(),
         ));
 
         std::thread::scope(|s| {
+            // one slot per input file, filled in as the jobs come back
+            let mut outputs: Vec<Option<PathBuf>> = vec![None; files.len()];
             // report every failure, but fail the build on the first one
             let mut failure: Option<String> = None;
-            let mut outputs: Vec<PathBuf> = Vec::with_capacity(files.len());
             let helper_thread_list = sync::Arc::clone(&list);
             let helper_thread_handle = s.spawn(move || {
                 let mut handles = Vec::with_capacity(files.len());
@@ -342,11 +349,11 @@ impl Build {
                     }
 
                     let handle = s.spawn(move || {
-                        let result =
-                            self.compile_file(nasm, file.unwrap().as_path(), args, src, dst);
+                        let (index, file) = file.unwrap();
+                        let result = self.compile_file(nasm, file.as_path(), args, src, dst);
                         // Release the token ASAP so that another job can start
                         drop(token);
-                        result
+                        (index, result)
                     });
                     handles.push(handle);
                 }
@@ -371,8 +378,9 @@ impl Build {
                 if file.is_none() {
                     break;
                 }
-                match self.compile_file(nasm, file.unwrap().as_path(), args, src, dst) {
-                    Ok(r) => outputs.push(r),
+                let (index, file) = file.unwrap();
+                match self.compile_file(nasm, file.as_path(), args, src, dst) {
+                    Ok(r) => outputs[index] = Some(r),
                     Err(e) => {
                         error!("{}", e);
                         failure.get_or_insert(e);
@@ -384,18 +392,19 @@ impl Build {
                 .join()
                 .unwrap_or_else(|e| panic::resume_unwind(e));
 
-            for out in thread_outputs {
+            for (index, out) in thread_outputs {
                 match out {
-                    Ok(p) => outputs.push(p),
+                    Ok(p) => outputs[index] = Some(p),
                     Err(e) => {
                         error!("{}", e);
                         failure.get_or_insert(e);
                     }
                 }
             }
+
             match failure {
                 Some(e) => Err(e),
-                None => Ok(outputs),
+                None => Ok(outputs.into_iter().flatten().collect()),
             }
         })
     }
