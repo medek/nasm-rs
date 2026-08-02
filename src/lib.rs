@@ -305,7 +305,9 @@ impl Build {
             files.iter().rev().collect::<Vec<&PathBuf>>(),
         ));
 
-        let thread_results: Vec<_> = std::thread::scope(|s| {
+        std::thread::scope(|s| {
+            // report every failure, but fail the build on the first one
+            let mut failure: Option<String> = None;
             let mut outputs: Vec<PathBuf> = Vec::with_capacity(files.len());
             let helper_thread_list = sync::Arc::clone(&list);
             let helper_thread_handle = s.spawn(move || {
@@ -373,6 +375,7 @@ impl Build {
                     Ok(r) => outputs.push(r),
                     Err(e) => {
                         error!("{}", e);
+                        failure.get_or_insert(e);
                     }
                 }
             }
@@ -385,13 +388,16 @@ impl Build {
                 match out {
                     Ok(p) => outputs.push(p),
                     Err(e) => {
-                        error!("{}", e)
+                        error!("{}", e);
+                        failure.get_or_insert(e);
                     }
                 }
             }
-            outputs
-        });
-        Ok(thread_results)
+            match failure {
+                Some(e) => Err(e),
+                None => Ok(outputs),
+            }
+        })
     }
 
     #[cfg(not(feature = "parallel"))]
@@ -437,7 +443,8 @@ impl Build {
         cmd.args(new_args);
         std::fs::create_dir_all(obj.parent().unwrap()).unwrap();
 
-        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))?;
+        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))
+            .map_err(|e| format!("{}: {}", file.display(), e))?;
         Ok(obj)
     }
 
@@ -594,6 +601,21 @@ fn test_build() {
         build.get_args("i686-unknown-linux-musl"),
         &["-felf32", "-I./", "-Idir/", "-Dfoo=1", "-Dbar", "-test"]
     );
+}
+
+#[test]
+fn test_compile_objects_inner_fails_on_error() {
+    let build = Build::new();
+    let files = [PathBuf::from("a.asm"), PathBuf::from("b.asm")];
+    let dst = env::temp_dir();
+    let res = build.compile_objects_inner(
+        Path::new("./no-such-assembler"),
+        &files,
+        &[],
+        Path::new("."),
+        &dst,
+    );
+    assert!(res.unwrap_err().contains(".asm"));
 }
 
 #[test]
