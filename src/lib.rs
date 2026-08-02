@@ -443,7 +443,8 @@ impl Build {
         cmd.args(new_args);
         std::fs::create_dir_all(obj.parent().unwrap()).unwrap();
 
-        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))?;
+        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))
+            .map_err(|e| format!("{}: {}", file.display(), e))?;
         Ok(obj)
     }
 
@@ -614,7 +615,7 @@ fn test_compile_objects_inner_fails_on_error() {
         Path::new("."),
         &dst,
     );
-    assert!(res.is_err());
+    assert!(res.unwrap_err().contains(".asm"));
 }
 
 #[test]
