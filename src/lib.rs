@@ -305,7 +305,9 @@ impl Build {
             files.iter().rev().collect::<Vec<&PathBuf>>(),
         ));
 
-        let thread_results: Vec<_> = std::thread::scope(|s| {
+        std::thread::scope(|s| {
+            // report every failure, but fail the build on the first one
+            let mut failure: Option<String> = None;
             let mut outputs: Vec<PathBuf> = Vec::with_capacity(files.len());
             let helper_thread_list = sync::Arc::clone(&list);
             let helper_thread_handle = s.spawn(move || {
@@ -373,6 +375,7 @@ impl Build {
                     Ok(r) => outputs.push(r),
                     Err(e) => {
                         error!("{}", e);
+                        failure.get_or_insert(e);
                     }
                 }
             }
@@ -385,13 +388,16 @@ impl Build {
                 match out {
                     Ok(p) => outputs.push(p),
                     Err(e) => {
-                        error!("{}", e)
+                        error!("{}", e);
+                        failure.get_or_insert(e);
                     }
                 }
             }
-            outputs
-        });
-        Ok(thread_results)
+            match failure {
+                Some(e) => Err(e),
+                None => Ok(outputs),
+            }
+        })
     }
 
     #[cfg(not(feature = "parallel"))]
