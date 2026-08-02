@@ -603,6 +603,21 @@ fn test_build() {
 }
 
 #[test]
+fn test_compile_objects_inner_fails_on_error() {
+    let build = Build::new();
+    let files = [PathBuf::from("a.asm"), PathBuf::from("b.asm")];
+    let dst = env::temp_dir();
+    let res = build.compile_objects_inner(
+        Path::new("./no-such-assembler"),
+        &files,
+        &[],
+        Path::new("."),
+        &dst,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
 fn test_parse_nasm_version() {
     let ver_str = "NASM version 2.14.02 compiled on Jan 22 2019";
     assert_eq!((2, 14, 2), parse_nasm_version(ver_str).unwrap());
