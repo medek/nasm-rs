@@ -618,6 +618,72 @@ fn test_compile_objects_inner_fails_on_error() {
     assert!(res.unwrap_err().contains(".asm"));
 }
 
+/// The parallel path only spawns threads when it finds a jobserver that
+/// supports non-blocking acquire, which a self-created one does not.
+/// So run the test again in a child process that gets a fifo jobserver.
+/// Returns true in the parent, which then has nothing left to do.
+#[cfg(all(unix, feature = "parallel"))]
+fn rerun_with_jobserver(test: &str) -> bool {
+    use std::io::Write;
+
+    if env::var_os("NASM_RS_TEST_JOBSERVER").is_some() {
+        return false;
+    }
+    let fifo = env::temp_dir().join(format!("{}.fifo", test));
+    let _ = std::fs::remove_file(&fifo);
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut tokens = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    tokens.write_all(b"++++++++").unwrap();
+
+    let status = Command::new(env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env("NASM_RS_TEST_JOBSERVER", "1")
+        .env(
+            "MAKEFLAGS",
+            format!("--jobserver-auth=fifo:{}", fifo.display()),
+        )
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&fifo);
+    assert!(status.success());
+    true
+}
+
+#[cfg(all(unix, not(feature = "parallel")))]
+fn rerun_with_jobserver(_test: &str) -> bool {
+    false
+}
+
+#[test]
+#[cfg(unix)]
+fn test_compile_objects_inner_keeps_order() {
+    if rerun_with_jobserver("test_compile_objects_inner_keeps_order") {
+        return;
+    }
+    let build = Build::new();
+    let files: Vec<PathBuf> = (0..16)
+        .map(|i| PathBuf::from(format!("{}.asm", i)))
+        .collect();
+    let dst = env::temp_dir();
+    let objs = build
+        .compile_objects_inner(Path::new("/bin/true"), &files, &[], Path::new("."), &dst)
+        .unwrap();
+    let expected: Vec<PathBuf> = files
+        .iter()
+        .map(|f| dst.join(f).with_extension("o"))
+        .collect();
+    assert_eq!(objs, expected);
+}
+
 #[test]
 fn test_parse_nasm_version() {
     let ver_str = "NASM version 2.14.02 compiled on Jan 22 2019";
