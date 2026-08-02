@@ -301,12 +301,21 @@ impl Build {
         });
         //we'll be making use of Vec::pop() which removes the last element. Reverse the list so
         //we're doing things in the order given (it might be important).
+        //Each entry carries its index, so that a job can put its object straight into the
+        //slot the caller expects it in no matter what order the jobs finish in.
         let list = sync::Arc::new(sync::RwLock::new(
-            files.iter().rev().collect::<Vec<&PathBuf>>(),
+            files
+                .iter()
+                .enumerate()
+                .rev()
+                .collect::<Vec<(usize, &PathBuf)>>(),
         ));
 
-        let thread_results: Vec<_> = std::thread::scope(|s| {
-            let mut outputs: Vec<PathBuf> = Vec::with_capacity(files.len());
+        std::thread::scope(|s| {
+            // one slot per input file, filled in as the jobs come back
+            let mut outputs: Vec<Option<PathBuf>> = vec![None; files.len()];
+            // report every failure, but fail the build on the first one
+            let mut failure: Option<String> = None;
             let helper_thread_list = sync::Arc::clone(&list);
             let helper_thread_handle = s.spawn(move || {
                 let mut handles = Vec::with_capacity(files.len());
@@ -340,11 +349,11 @@ impl Build {
                     }
 
                     let handle = s.spawn(move || {
-                        let result =
-                            self.compile_file(nasm, file.unwrap().as_path(), args, src, dst);
+                        let (index, file) = file.unwrap();
+                        let result = self.compile_file(nasm, file.as_path(), args, src, dst);
                         // Release the token ASAP so that another job can start
                         drop(token);
-                        result
+                        (index, result)
                     });
                     handles.push(handle);
                 }
@@ -369,10 +378,12 @@ impl Build {
                 if file.is_none() {
                     break;
                 }
-                match self.compile_file(nasm, file.unwrap().as_path(), args, src, dst) {
-                    Ok(r) => outputs.push(r),
+                let (index, file) = file.unwrap();
+                match self.compile_file(nasm, file.as_path(), args, src, dst) {
+                    Ok(r) => outputs[index] = Some(r),
                     Err(e) => {
                         error!("{}", e);
+                        failure.get_or_insert(e);
                     }
                 }
             }
@@ -381,17 +392,21 @@ impl Build {
                 .join()
                 .unwrap_or_else(|e| panic::resume_unwind(e));
 
-            for out in thread_outputs {
+            for (index, out) in thread_outputs {
                 match out {
-                    Ok(p) => outputs.push(p),
+                    Ok(p) => outputs[index] = Some(p),
                     Err(e) => {
-                        error!("{}", e)
+                        error!("{}", e);
+                        failure.get_or_insert(e);
                     }
                 }
             }
-            outputs
-        });
-        Ok(thread_results)
+
+            match failure {
+                Some(e) => Err(e),
+                None => Ok(outputs.into_iter().flatten().collect()),
+            }
+        })
     }
 
     #[cfg(not(feature = "parallel"))]
@@ -437,7 +452,8 @@ impl Build {
         cmd.args(new_args);
         std::fs::create_dir_all(obj.parent().unwrap()).unwrap();
 
-        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))?;
+        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))
+            .map_err(|e| format!("{}: {}", file.display(), e))?;
         Ok(obj)
     }
 
@@ -594,6 +610,87 @@ fn test_build() {
         build.get_args("i686-unknown-linux-musl"),
         &["-felf32", "-I./", "-Idir/", "-Dfoo=1", "-Dbar", "-test"]
     );
+}
+
+#[test]
+fn test_compile_objects_inner_fails_on_error() {
+    let build = Build::new();
+    let files = [PathBuf::from("a.asm"), PathBuf::from("b.asm")];
+    let dst = env::temp_dir();
+    let res = build.compile_objects_inner(
+        Path::new("./no-such-assembler"),
+        &files,
+        &[],
+        Path::new("."),
+        &dst,
+    );
+    assert!(res.unwrap_err().contains(".asm"));
+}
+
+/// The parallel path only spawns threads when it finds a jobserver that
+/// supports non-blocking acquire, which a self-created one does not.
+/// So run the test again in a child process that gets a fifo jobserver.
+/// Returns true in the parent, which then has nothing left to do.
+#[cfg(all(unix, feature = "parallel"))]
+fn rerun_with_jobserver(test: &str) -> bool {
+    use std::io::Write;
+
+    if env::var_os("NASM_RS_TEST_JOBSERVER").is_some() {
+        return false;
+    }
+    let fifo = env::temp_dir().join(format!("{}.fifo", test));
+    let _ = std::fs::remove_file(&fifo);
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut tokens = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    tokens.write_all(b"++++++++").unwrap();
+
+    let status = Command::new(env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env("NASM_RS_TEST_JOBSERVER", "1")
+        .env(
+            "MAKEFLAGS",
+            format!("--jobserver-auth=fifo:{}", fifo.display()),
+        )
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_file(&fifo);
+    assert!(status.success());
+    true
+}
+
+#[cfg(all(unix, not(feature = "parallel")))]
+fn rerun_with_jobserver(_test: &str) -> bool {
+    false
+}
+
+#[test]
+#[cfg(unix)]
+fn test_compile_objects_inner_keeps_order() {
+    if rerun_with_jobserver("test_compile_objects_inner_keeps_order") {
+        return;
+    }
+    let build = Build::new();
+    let files: Vec<PathBuf> = (0..16)
+        .map(|i| PathBuf::from(format!("{}.asm", i)))
+        .collect();
+    let dst = env::temp_dir();
+    let objs = build
+        .compile_objects_inner(Path::new("/bin/true"), &files, &[], Path::new("."), &dst)
+        .unwrap();
+    let expected: Vec<PathBuf> = files
+        .iter()
+        .map(|f| dst.join(f).with_extension("o"))
+        .collect();
+    assert_eq!(objs, expected);
 }
 
 #[test]
