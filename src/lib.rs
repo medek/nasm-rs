@@ -437,7 +437,14 @@ impl Build {
         cmd.args(new_args);
         std::fs::create_dir_all(obj.parent().unwrap()).unwrap();
 
-        run(cmd.arg(src.join(file)).arg("-o").arg(&obj))?;
+        // NASM embeds the input path, so strip the cwd prefix for reproducibility.
+        let input = src.join(file);
+        let input = match input.strip_prefix(env::current_dir().unwrap()) {
+            // Add a `./` prefix in case the filename starts with a dash.
+            Ok(relative) => Path::new(".").join(relative),
+            Err(_) => input,
+        };
+        run(cmd.arg(input).arg("-o").arg(&obj))?;
         Ok(obj)
     }
 
