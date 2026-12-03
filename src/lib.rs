@@ -439,9 +439,9 @@ impl Build {
 
         // NASM embeds the input path, so strip the cwd prefix for reproducibility.
         let input = src.join(file);
-        let cwd = std::env::current_dir().ok();
-        let relative = cwd.as_ref().and_then(|dir| input.strip_prefix(dir).ok());
-        let input = relative
+        let input = input
+            .strip_prefix(env::current_dir().unwrap())
+            .ok()
             .filter(|p| !p.to_string_lossy().starts_with('-'))
             .unwrap_or(&input);
         run(cmd.arg(input).arg("-o").arg(&obj))?;
