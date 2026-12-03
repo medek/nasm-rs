@@ -440,6 +440,7 @@ impl Build {
         // NASM embeds the input path, so strip the cwd prefix for reproducibility.
         let input = src.join(file);
         let input = match input.strip_prefix(env::current_dir().unwrap()) {
+            // Add a `./` prefix in case the filename starts with a dash.
             Ok(relative) => Path::new(".").join(relative),
             Err(_) => input,
         };
