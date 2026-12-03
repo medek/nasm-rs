@@ -439,11 +439,10 @@ impl Build {
 
         // NASM embeds the input path, so strip the cwd prefix for reproducibility.
         let input = src.join(file);
-        let input = input
-            .strip_prefix(env::current_dir().unwrap())
-            .ok()
-            .filter(|p| !p.to_string_lossy().starts_with('-'))
-            .unwrap_or(&input);
+        let input = match input.strip_prefix(env::current_dir().unwrap()) {
+            Ok(relative) => Path::new(".").join(relative),
+            Err(_) => input,
+        };
         run(cmd.arg(input).arg("-o").arg(&obj))?;
         Ok(obj)
     }
